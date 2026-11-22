@@ -19,10 +19,20 @@
 #include <vector>
 
 #ifdef _WIN32
-#define popen _popen
-#define pclose _pclose
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
 #else
+#include <cerrno>
+#include <cstring>
+#include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
 #endif
 
 namespace fs = std::filesystem;
@@ -35,68 +45,177 @@ struct Error : std::runtime_error {
 };
 
 // ------------------------------------------------------------ process utils
+//
+// Child processes are started directly (posix_spawnp / CreateProcess), never through a shell, so
+// no argument is ever interpreted by sh or cmd.exe.
 
-static std::string quote_arg(const std::string& s) {
-#ifdef _WIN32
-    std::string out = "\"";
-    for (char c : s) {
-        if (c == '"') out += "\\\"";
-        else out += c;
-    }
-    return out + "\"";
-#else
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
-    }
-    return out + "'";
-#endif
-}
-
-static std::string join_cmd(const std::vector<std::string>& args) {
-    std::string cmd;
-    for (const auto& a : args) {
-        if (!cmd.empty()) cmd += ' ';
-        cmd += quote_arg(a);
-    }
-#ifdef _WIN32
-    return "\"" + cmd + "\"";  // cmd.exe strips one outer pair of quotes
-#else
-    return cmd;
-#endif
-}
+enum class Output {
+    inherit,  // child writes to our stdout/stderr
+    capture,  // capture stdout, stderr goes to our stderr
+    merged,   // capture stdout and stderr together
+};
 
 struct ProcResult {
     int code;
     std::string output;
 };
 
-// Runs a command, capturing stdout (and stderr if merge_stderr).
-static ProcResult capture(const std::vector<std::string>& args, bool merge_stderr) {
-    std::string cmd = join_cmd(args);
-    if (merge_stderr) cmd += " 2>&1";
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) throw Error("could not start " + args[0]);
-    std::string out;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof buf, pipe)) > 0) out.append(buf, n);
-    int status = pclose(pipe);
-#ifndef _WIN32
-    if (WIFEXITED(status)) status = WEXITSTATUS(status);
-#endif
-    return {status, out};
+#ifdef _WIN32
+
+// Quotes one argument so that the child's CommandLineToArgvW / CRT parser gets it back unchanged.
+static std::string quote_arg(const std::string& s) {
+    if (!s.empty() && s.find_first_of(" \t\n\v\"") == std::string::npos) return s;
+    std::string out = "\"";
+    size_t backslashes = 0;
+    for (char c : s) {
+        if (c == '\\') {
+            ++backslashes;
+            continue;
+        }
+        if (c == '"') out.append(backslashes * 2 + 1, '\\');
+        else out.append(backslashes, '\\');
+        out += c;
+        backslashes = 0;
+    }
+    out.append(backslashes * 2, '\\');
+    return out + "\"";
 }
+
+#else
+
+// Only used to show commands with -v; POSIX processes get their arguments as an argv array.
+static std::string quote_arg(const std::string& s) {
+    if (!s.empty() && s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                          "0123456789-_./:=+,") == std::string::npos)
+        return s;
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    return out + "'";
+}
+
+#endif
+
+// The full command line, quoted. On Windows this is the exact string passed to CreateProcess;
+// on POSIX it is for display only (-v).
+static std::string join_cmd(const std::vector<std::string>& args) {
+    std::string cmd;
+    for (const auto& a : args) {
+        if (!cmd.empty()) cmd += ' ';
+        cmd += quote_arg(a);
+    }
+    return cmd;
+}
+
+#ifdef _WIN32
+
+// NOT TESTED: the Windows code path has not been built or run yet.
+static ProcResult run_process(const std::vector<std::string>& args, Output mode) {
+    HANDLE read_end = nullptr, write_end = nullptr;
+    if (mode != Output::inherit) {
+        SECURITY_ATTRIBUTES sa = {sizeof sa, nullptr, TRUE};
+        if (!CreatePipe(&read_end, &write_end, &sa, 0)) throw Error("could not create a pipe");
+        SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    STARTUPINFOA si = {};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = write_end ? write_end : GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = mode == Output::merged ? write_end : GetStdHandle(STD_ERROR_HANDLE);
+
+    // No application name: CreateProcess searches PATH and adds ".exe". cmd.exe is not involved.
+    std::string cmd = join_cmd(args);
+    std::vector<char> buf(cmd.begin(), cmd.end());
+    buf.push_back('\0');
+    PROCESS_INFORMATION pi = {};
+    BOOL ok = CreateProcessA(nullptr, buf.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr,
+                             &si, &pi);
+    DWORD err = GetLastError();
+    if (write_end) CloseHandle(write_end);  // so ReadFile sees EOF when the child exits
+    if (!ok) {
+        if (read_end) CloseHandle(read_end);
+        throw Error("could not start " + args[0] + " (error " + std::to_string(err) + ")");
+    }
+
+    std::string out;
+    if (read_end) {
+        char chunk[4096];
+        DWORD n;
+        while (ReadFile(read_end, chunk, sizeof chunk, &n, nullptr) && n > 0) out.append(chunk, n);
+        CloseHandle(read_end);
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return {static_cast<int>(code), out};
+}
+
+#else
+
+static ProcResult run_process(const std::vector<std::string>& args, Output mode) {
+    std::vector<char*> argv;
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    int fds[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    if (mode != Output::inherit) {
+        if (pipe(fds) != 0) {
+            posix_spawn_file_actions_destroy(&actions);
+            throw Error("could not create a pipe");
+        }
+        posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+        if (mode == Output::merged)
+            posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&actions, fds[0]);
+        posix_spawn_file_actions_addclose(&actions, fds[1]);
+    }
+
+    pid_t pid;
+    int err = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (fds[1] != -1) close(fds[1]);  // so read() sees EOF when the child exits
+    if (err != 0) {
+        if (fds[0] != -1) close(fds[0]);
+        throw Error("could not start " + args[0] + ": " + std::strerror(err));
+    }
+
+    std::string out;
+    if (fds[0] != -1) {
+        char chunk[4096];
+        for (;;) {
+            ssize_t n = read(fds[0], chunk, sizeof chunk);
+            if (n > 0) out.append(chunk, static_cast<size_t>(n));
+            else if (n == 0 || errno != EINTR) break;
+        }
+        close(fds[0]);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+    int code = WIFEXITED(status) ? WEXITSTATUS(status)
+               : WIFSIGNALED(status) ? 128 + WTERMSIG(status)
+                                     : 1;
+    return {code, out};
+}
+
+#endif
 
 static void run_ffmpeg(const std::vector<std::string>& args) {
     if (g_verbose) {
         std::cerr << "$ " << join_cmd(args) << "\n";
-        int rc = std::system(join_cmd(args).c_str());
+        int rc = run_process(args, Output::inherit).code;
         if (rc != 0) throw Error("ffmpeg failed (exit code " + std::to_string(rc) + ")");
         return;
     }
-    ProcResult r = capture(args, true);
+    ProcResult r = run_process(args, Output::merged);
     if (r.code != 0) {
         // show the last lines of ffmpeg's log
         std::vector<std::string> lines;
@@ -109,17 +228,18 @@ static void run_ffmpeg(const std::vector<std::string>& args) {
     }
 }
 
-static bool on_path(const std::string& tool) {
-#ifdef _WIN32
-    return capture({"where", tool}, true).code == 0;
-#else
-    return std::system(("command -v " + tool + " >/dev/null 2>&1").c_str()) == 0;
-#endif
+// True if the tool can be started. 127 is what some spawn implementations return when exec fails.
+static bool can_run(const std::string& tool) {
+    try {
+        return run_process({tool, "-version"}, Output::merged).code != 127;
+    } catch (const Error&) {
+        return false;
+    }
 }
 
 static void require_ffmpeg() {
     for (const char* t : {"ffmpeg", "ffprobe"}) {
-        if (!on_path(t))
+        if (!can_run(t))
             throw Error(std::string("'") + t +
                         "' was not found on your PATH. Install ffmpeg first "
                         "(brew install ffmpeg / sudo apt install ffmpeg / winget install ffmpeg).");
@@ -200,11 +320,11 @@ struct MediaInfo {
 // Parses ffprobe "-of flat" output, e.g.  streams.stream.0.codec_name="h264"
 static MediaInfo probe(const std::string& path) {
     if (!fs::is_regular_file(path)) throw Error("file not found: " + path);
-    ProcResult r = capture({"ffprobe", "-v", "error", "-of", "flat", "-show_entries",
-                            "format=duration,size,format_name:stream=codec_type,codec_name,"
-                            "width,height,pix_fmt,r_frame_rate,sample_rate,channels",
-                            path},
-                           false);
+    ProcResult r = run_process({"ffprobe", "-v", "error", "-of", "flat", "-show_entries",
+                                "format=duration,size,format_name:stream=codec_type,codec_name,"
+                                "width,height,pix_fmt,r_frame_rate,sample_rate,channels",
+                                path},
+                               Output::capture);
     if (r.code != 0) throw Error("could not read " + path);
 
     MediaInfo info;

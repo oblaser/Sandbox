@@ -73,6 +73,8 @@ g++ -std=c++17 -O2 -o easy-cut main.cpp && sudo cp easy-cut /usr/local/bin/
 ```
 
 ### MSVC
+> **Note:** Windows support is not built or tested yet.
+
 Run from a Developer Command Prompt for Visual Studio:
 ```batch
 cl /nologo /std:c++17 /O2 /EHsc main.cpp /Fe:easy-cut.exe

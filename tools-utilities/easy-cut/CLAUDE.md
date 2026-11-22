@@ -59,10 +59,14 @@ inputs without audio.
   scaled/padded to the first file's size and frame rate, and inputs without audio get
   `anullsrc` silence. `difference()` tells the user why it is re-encoding.
 - **Multi-range cuts** (`-k` repeated) cut each part into a temp dir, then concat-copy the parts.
-- **Running processes:** every command goes through `join_cmd()` / `quote_arg()`, then
-  `popen`. Never build a command string by hand: always pass a `std::vector<std::string>`
-  of arguments so the quoting stays correct. POSIX uses single quotes; Windows uses
-  double quotes plus an outer pair for cmd.exe.
+- **Running processes:** every command goes through `run_process(args, Output::…)`, which
+  starts the program directly, never through a shell: `posix_spawnp` on POSIX,
+  `CreateProcessA` on Windows. Never use `system()` / `popen()` and never build a command
+  string by hand: always pass a `std::vector<std::string>` of arguments. On Windows,
+  `quote_arg()` quotes for the child's CommandLineToArgvW parsing; on POSIX, `join_cmd()` is
+  only used to show the command with `-v`.
+- **Windows is not built or tested yet.** The `_WIN32` code paths (including `run_process`)
+  have never been compiled or run. Treat them as a draft and say so when changing them.
 - **Probing:** `ffprobe -of flat` is parsed with regexes into `MediaInfo`.
   Add new fields to the `-show_entries` list in `probe()`.
 - **Errors:** throw `Error` with a message the user can act on. `main` prints
@@ -82,4 +86,7 @@ inputs without audio.
 - Optional build that links libavformat/libavcodec for a single binary with no ffmpeg needed
 - `split` command (into N parts or every N seconds)
 - Automated tests (e.g. a shell script, run with CTest)
-- A Windows process runner built on CreateProcess instead of `_popen`
+- Build and test on Windows (MSVC). The CreateProcess runner exists but has never been run.
+- Unicode file names on Windows: `main` gets arguments in the ANSI code page and the runner
+  uses `CreateProcessA`, so names outside that code page break. Fix: UTF-8 args from
+  `GetCommandLineW`, `CreateProcessW`, and `fs::u8path` for file checks.
