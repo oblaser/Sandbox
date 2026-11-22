@@ -1,0 +1,605 @@
+// easy-cut: cut and merge video files with ffmpeg.
+// C++17, no dependencies besides the ffmpeg/ffprobe executables on PATH.
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <random>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#define popen _popen
+#define pclose _pclose
+#else
+#include <sys/wait.h>
+#endif
+
+namespace fs = std::filesystem;
+
+static const char* VERSION = "0.1.0";
+static bool g_verbose = false;
+
+struct Error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// ------------------------------------------------------------ process utils
+
+static std::string quote_arg(const std::string& s) {
+#ifdef _WIN32
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else out += c;
+    }
+    return out + "\"";
+#else
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    return out + "'";
+#endif
+}
+
+static std::string join_cmd(const std::vector<std::string>& args) {
+    std::string cmd;
+    for (const auto& a : args) {
+        if (!cmd.empty()) cmd += ' ';
+        cmd += quote_arg(a);
+    }
+#ifdef _WIN32
+    return "\"" + cmd + "\"";  // cmd.exe strips one outer pair of quotes
+#else
+    return cmd;
+#endif
+}
+
+struct ProcResult {
+    int code;
+    std::string output;
+};
+
+// Runs a command, capturing stdout (and stderr if merge_stderr).
+static ProcResult capture(const std::vector<std::string>& args, bool merge_stderr) {
+    std::string cmd = join_cmd(args);
+    if (merge_stderr) cmd += " 2>&1";
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) throw Error("could not start " + args[0]);
+    std::string out;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, pipe)) > 0) out.append(buf, n);
+    int status = pclose(pipe);
+#ifndef _WIN32
+    if (WIFEXITED(status)) status = WEXITSTATUS(status);
+#endif
+    return {status, out};
+}
+
+static void run_ffmpeg(const std::vector<std::string>& args) {
+    if (g_verbose) {
+        std::cerr << "$ " << join_cmd(args) << "\n";
+        int rc = std::system(join_cmd(args).c_str());
+        if (rc != 0) throw Error("ffmpeg failed (exit code " + std::to_string(rc) + ")");
+        return;
+    }
+    ProcResult r = capture(args, true);
+    if (r.code != 0) {
+        // show the last lines of ffmpeg's log
+        std::vector<std::string> lines;
+        std::istringstream is(r.output);
+        for (std::string l; std::getline(is, l);) lines.push_back(l);
+        std::string tail;
+        for (size_t i = lines.size() > 15 ? lines.size() - 15 : 0; i < lines.size(); ++i)
+            tail += lines[i] + "\n";
+        throw Error("ffmpeg failed:\n" + tail);
+    }
+}
+
+static bool on_path(const std::string& tool) {
+#ifdef _WIN32
+    return capture({"where", tool}, true).code == 0;
+#else
+    return std::system(("command -v " + tool + " >/dev/null 2>&1").c_str()) == 0;
+#endif
+}
+
+static void require_ffmpeg() {
+    for (const char* t : {"ffmpeg", "ffprobe"}) {
+        if (!on_path(t))
+            throw Error(std::string("'") + t +
+                        "' was not found on your PATH. Install ffmpeg first "
+                        "(brew install ffmpeg / sudo apt install ffmpeg / winget install ffmpeg).");
+    }
+}
+
+// ------------------------------------------------------------ time helpers
+
+static double parse_time(const std::string& v) {
+    static const std::regex re(R"(\d+(\.\d+)?(:\d{1,2}(\.\d+)?){0,2})");
+    if (!std::regex_match(v, re))
+        throw Error("invalid time '" + v + "' (use seconds, MM:SS or HH:MM:SS[.ms])");
+    double secs = 0;
+    std::istringstream is(v);
+    for (std::string part; std::getline(is, part, ':');) secs = secs * 60 + std::stod(part);
+    return secs;
+}
+
+static std::string fmt_time(double s) {
+    int h = int(s / 3600);
+    int m = int((s - h * 3600) / 60);
+    double sec = s - h * 3600 - m * 60;
+    std::ostringstream os;
+    os << std::setfill('0') << std::setw(2) << h << ':' << std::setw(2) << m << ':'
+       << std::fixed << std::setprecision(3) << std::setw(6) << sec;
+    return os.str();
+}
+
+static std::string num(double v) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(3) << v;
+    return os.str();
+}
+
+struct Range {
+    double start = 0;
+    std::optional<double> end;
+};
+
+static Range parse_range(const std::string& v) {
+    auto dash = v.find('-');
+    if (dash == std::string::npos) throw Error("invalid range '" + v + "' (use START-END)");
+    Range r;
+    std::string a = v.substr(0, dash), b = v.substr(dash + 1);
+    if (!a.empty()) r.start = parse_time(a);
+    if (!b.empty()) r.end = parse_time(b);
+    if (r.end && *r.end <= r.start) throw Error("range '" + v + "': end must be after start");
+    return r;
+}
+
+// ------------------------------------------------------------ probing
+
+struct Stream {
+    std::map<std::string, std::string> f;
+    std::string get(const std::string& k) const {
+        auto it = f.find(k);
+        return it == f.end() ? "" : it->second;
+    }
+};
+
+struct MediaInfo {
+    std::string path;
+    std::map<std::string, std::string> format;
+    std::vector<Stream> streams;
+
+    double duration() const {
+        auto it = format.find("duration");
+        if (it == format.end() || it->second.empty() || it->second == "N/A") return 0;
+        return std::stod(it->second);
+    }
+    const Stream* first(const std::string& type) const {
+        for (const auto& s : streams)
+            if (s.get("codec_type") == type) return &s;
+        return nullptr;
+    }
+};
+
+// Parses ffprobe "-of flat" output, e.g.  streams.stream.0.codec_name="h264"
+static MediaInfo probe(const std::string& path) {
+    if (!fs::is_regular_file(path)) throw Error("file not found: " + path);
+    ProcResult r = capture({"ffprobe", "-v", "error", "-of", "flat", "-show_entries",
+                            "format=duration,size,format_name:stream=codec_type,codec_name,"
+                            "width,height,pix_fmt,r_frame_rate,sample_rate,channels",
+                            path},
+                           false);
+    if (r.code != 0) throw Error("could not read " + path);
+
+    MediaInfo info;
+    info.path = path;
+    std::istringstream is(r.output);
+    static const std::regex stream_re(R"(streams\.stream\.(\d+)\.(\w+)=\"?([^\"]*)\"?)");
+    static const std::regex format_re(R"(format\.(\w+)=\"?([^\"]*)\"?)");
+    std::smatch m;
+    for (std::string line; std::getline(is, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (std::regex_match(line, m, stream_re)) {
+            size_t idx = std::stoul(m[1]);
+            if (info.streams.size() <= idx) info.streams.resize(idx + 1);
+            info.streams[idx].f[m[2]] = m[3];
+        } else if (std::regex_match(line, m, format_re)) {
+            info.format[m[1]] = m[2];
+        }
+    }
+    return info;
+}
+
+// Properties that must match for a lossless (stream copy) concat.
+static std::vector<std::pair<std::string, std::string>> signature(const MediaInfo& i) {
+    const Stream* v = i.first("video");
+    const Stream* a = i.first("audio");
+    std::vector<std::pair<std::string, std::string>> s;
+    for (auto k : {"codec_name", "width", "height", "pix_fmt", "r_frame_rate"})
+        s.emplace_back(std::string("video ") + k, v ? v->get(k) : "none");
+    for (auto k : {"codec_name", "sample_rate", "channels"})
+        s.emplace_back(std::string("audio ") + k, a ? a->get(k) : "none");
+    return s;
+}
+
+// Returns e.g. "video pix_fmt yuv420p vs yuv444p", or "" if identical.
+static std::string difference(const MediaInfo& ref, const MediaInfo& other) {
+    auto r = signature(ref), o = signature(other);
+    std::string d;
+    for (size_t k = 0; k < r.size(); ++k)
+        if (r[k].second != o[k].second)
+            d += (d.empty() ? "" : ", ") + r[k].first + " " + o[k].second + " vs " + r[k].second;
+    return d;
+}
+
+// ------------------------------------------------------------ shared helpers
+
+struct EncodeOpts {
+    int crf = 20;
+    std::string preset = "veryfast";
+};
+
+static void add_encode_args(std::vector<std::string>& cmd, const EncodeOpts& e) {
+    cmd.insert(cmd.end(), {"-c:v", "libx264", "-crf", std::to_string(e.crf), "-preset", e.preset,
+                           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"});
+}
+
+static bool is_mp4_like(const std::string& p) {
+    std::string ext = fs::path(p).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    return ext == ".mp4" || ext == ".mov" || ext == ".m4v";
+}
+
+static std::string default_output(const std::string& input, const std::string& tag) {
+    fs::path p(input);
+    return (p.parent_path() / (p.stem().string() + "_" + tag + p.extension().string())).string();
+}
+
+static void check_output(const std::string& out, bool overwrite) {
+    if (fs::exists(out) && !overwrite) throw Error(out + " already exists (use -y to overwrite)");
+}
+
+struct TempDir {
+    fs::path path;
+    TempDir() {
+        std::random_device rd;
+        path = fs::temp_directory_path() / ("easy-cut-" + std::to_string(rd()));
+        fs::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+static void concat_copy(const std::vector<std::string>& files, const std::string& out) {
+    TempDir tmp;
+    fs::path list = tmp.path / "list.txt";
+    {
+        std::ofstream os(list);
+        for (const auto& f : files) {
+            std::string abs = fs::absolute(f).generic_string(), esc;
+            for (char c : abs) esc += (c == '\'') ? std::string("'\\''") : std::string(1, c);
+            os << "file '" << esc << "'\n";
+        }
+    }
+    run_ffmpeg({"ffmpeg", "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i",
+                list.string(), "-map", "0", "-c", "copy", out});
+}
+
+// ------------------------------------------------------------ cut
+
+static void cut_segment(const std::string& src, const std::string& dst, const Range& r,
+                        bool accurate, const EncodeOpts& e) {
+    std::vector<std::string> cmd = {"ffmpeg", "-hide_banner", "-y", "-ss", num(r.start), "-i", src};
+    if (r.end) cmd.insert(cmd.end(), {"-t", num(*r.end - r.start)});
+    cmd.insert(cmd.end(), {"-map", "0:v?", "-map", "0:a?"});
+    if (accurate) {
+        add_encode_args(cmd, e);
+    } else {
+        cmd.insert(cmd.end(), {"-c", "copy", "-avoid_negative_ts", "make_zero"});
+    }
+    if (is_mp4_like(dst)) cmd.insert(cmd.end(), {"-movflags", "+faststart"});
+    cmd.push_back(dst);
+    run_ffmpeg(cmd);
+}
+
+struct CutArgs {
+    std::string input, output;
+    std::optional<double> start, end, duration;
+    std::vector<Range> keep;
+    bool accurate = false, overwrite = false;
+    EncodeOpts enc;
+};
+
+static void cmd_cut(CutArgs a) {
+    MediaInfo info = probe(a.input);
+    double total = info.duration();
+
+    std::vector<Range> ranges = a.keep;
+    if (a.start || a.end || a.duration || ranges.empty()) {
+        if (!ranges.empty()) throw Error("use either --start/--end or --keep, not both");
+        Range r;
+        r.start = a.start.value_or(0);
+        r.end = a.end;
+        if (a.duration) {
+            if (a.end) throw Error("use either --end or --duration, not both");
+            r.end = r.start + *a.duration;
+        }
+        if (r.end && *r.end <= r.start) throw Error("end must be after start");
+        ranges.push_back(r);
+    }
+    for (const auto& r : ranges)
+        if (total > 0 && r.start >= total)
+            throw Error("start " + fmt_time(r.start) + " is past the end of the video (" +
+                        fmt_time(total) + ")");
+
+    std::string out = a.output.empty() ? default_output(a.input, "cut") : a.output;
+    check_output(out, a.overwrite);
+
+    std::cout << "Cutting " << a.input << " -> " << out << "  ["
+              << (a.accurate ? "re-encoding (frame-accurate)"
+                             : "stream copy (fast, lossless; cuts snap to keyframes)")
+              << "]\n";
+    auto describe = [](const Range& r) {
+        std::cout << "  keep " << fmt_time(r.start) << " - "
+                  << (r.end ? fmt_time(*r.end) : std::string("end")) << "\n";
+    };
+
+    if (ranges.size() == 1) {
+        describe(ranges[0]);
+        cut_segment(a.input, out, ranges[0], a.accurate, a.enc);
+    } else {
+        TempDir tmp;
+        std::string ext = fs::path(out).extension().string();
+        if (ext.empty()) ext = fs::path(a.input).extension().string();
+        std::vector<std::string> parts;
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            describe(ranges[i]);
+            std::string part = (tmp.path / ("part" + std::to_string(i) + ext)).string();
+            cut_segment(a.input, part, ranges[i], a.accurate, a.enc);
+            parts.push_back(part);
+        }
+        concat_copy(parts, out);
+    }
+    std::cout << "Done: " << out << "\n";
+}
+
+// ------------------------------------------------------------ merge
+
+static void concat_reencode(const std::vector<MediaInfo>& infos, const std::string& out,
+                            const EncodeOpts& e) {
+    const Stream* v0 = infos[0].first("video");
+    if (!v0) throw Error(infos[0].path + " has no video stream");
+    int w = std::stoi(v0->get("width")), h = std::stoi(v0->get("height"));
+    w -= w % 2;
+    h -= h % 2;
+    std::string fps = v0->get("r_frame_rate");
+    if (fps.empty() || fps == "0/0") fps = "30";
+    bool any_audio = std::any_of(infos.begin(), infos.end(),
+                                 [](const MediaInfo& i) { return i.first("audio") != nullptr; });
+
+    std::vector<std::string> cmd = {"ffmpeg", "-hide_banner", "-y"};
+    for (const auto& i : infos) cmd.insert(cmd.end(), {"-i", i.path});
+
+    std::string filters, labels;
+    size_t silent_idx = infos.size();
+    std::string W = std::to_string(w), H = std::to_string(h);
+    for (size_t i = 0; i < infos.size(); ++i) {
+        std::string n = std::to_string(i);
+        if (!infos[i].first("video")) throw Error(infos[i].path + " has no video stream");
+        filters += "[" + n + ":v:0]scale=" + W + ":" + H +
+                   ":force_original_aspect_ratio=decrease,pad=" + W + ":" + H +
+                   ":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=" + fps + ",format=yuv420p[v" + n + "];";
+        labels += "[v" + n + "]";
+        if (any_audio) {
+            if (infos[i].first("audio")) {
+                filters += "[" + n + ":a:0]aformat=sample_rates=48000:channel_layouts=stereo[a" +
+                           n + "];";
+                labels += "[a" + n + "]";
+            } else {  // fill with silence so every segment has an audio track
+                cmd.insert(cmd.end(), {"-f", "lavfi", "-t", num(infos[i].duration()), "-i",
+                                       "anullsrc=r=48000:cl=stereo"});
+                labels += "[" + std::to_string(silent_idx++) + ":a]";
+            }
+        }
+    }
+    filters += labels + "concat=n=" + std::to_string(infos.size()) +
+               ":v=1:a=" + (any_audio ? "1[v][a]" : "0[v]");
+
+    cmd.insert(cmd.end(), {"-filter_complex", filters, "-map", "[v]"});
+    if (any_audio) cmd.insert(cmd.end(), {"-map", "[a]"});
+    add_encode_args(cmd, e);
+    if (is_mp4_like(out)) cmd.insert(cmd.end(), {"-movflags", "+faststart"});
+    cmd.push_back(out);
+    run_ffmpeg(cmd);
+}
+
+struct MergeArgs {
+    std::vector<std::string> inputs;
+    std::string output;
+    bool reencode = false, overwrite = false;
+    EncodeOpts enc;
+};
+
+static void cmd_merge(const MergeArgs& a) {
+    if (a.inputs.size() < 2) throw Error("merge needs at least two input files");
+    std::vector<MediaInfo> infos;
+    for (const auto& f : a.inputs) infos.push_back(probe(f));
+
+    std::string out = a.output.empty() ? default_output(a.inputs[0], "merged") : a.output;
+    check_output(out, a.overwrite);
+
+    bool compatible = true;
+    for (size_t i = 1; i < infos.size(); ++i) {
+        std::string d = difference(infos[0], infos[i]);
+        if (!d.empty()) {
+            if (!a.reencode) std::cout << "Note: " << infos[i].path << " differs (" << d << ")\n";
+            compatible = false;
+        }
+    }
+    bool reencode = a.reencode || !compatible;
+    if (!compatible && !a.reencode)
+        std::cout << "-> re-encoding to " << infos[0].path << "'s resolution and frame rate\n";
+    std::cout << "Merging " << a.inputs.size() << " files -> " << out << "  ["
+              << (reencode ? "re-encoding" : "stream copy (fast, lossless)") << "]\n";
+    for (const auto& i : infos)
+        std::cout << "  + " << i.path << "  (" << fmt_time(i.duration()) << ")\n";
+
+    if (reencode) concat_reencode(infos, out, a.enc);
+    else concat_copy(a.inputs, out);
+    std::cout << "Done: " << out << "\n";
+}
+
+// ------------------------------------------------------------ info
+
+static void cmd_info(const std::vector<std::string>& inputs) {
+    for (const auto& p : inputs) {
+        MediaInfo i = probe(p);
+        double mb = 0;
+        try { mb = std::stod(i.format["size"]) / 1048576.0; } catch (...) {}
+        std::cout << p << "\n"
+                  << "  duration : " << fmt_time(i.duration()) << "\n"
+                  << "  size     : " << std::fixed << std::setprecision(1) << mb
+                  << " MB   container: " << i.format["format_name"] << "\n";
+        for (const auto& s : i.streams) {
+            std::string t = s.get("codec_type");
+            if (t == "video")
+                std::cout << "  video    : " << s.get("codec_name") << " " << s.get("width") << "x"
+                          << s.get("height") << " @ " << s.get("r_frame_rate") << " fps  "
+                          << s.get("pix_fmt") << "\n";
+            else if (t == "audio")
+                std::cout << "  audio    : " << s.get("codec_name") << " " << s.get("sample_rate")
+                          << " Hz " << s.get("channels") << " ch\n";
+            else if (!t.empty())
+                std::cout << "  " << std::left << std::setw(9) << t << ": " << s.get("codec_name")
+                          << "\n";
+        }
+    }
+}
+
+// ------------------------------------------------------------ CLI
+
+static void usage(std::ostream& os) {
+    os << "easy-cut " << VERSION << " - cut and merge video files with ffmpeg\n\n"
+          "Usage:\n"
+          "  easy-cut cut   INPUT [-s START] [-e END | -d DURATION] [-o OUT] [options]\n"
+          "  easy-cut cut   INPUT -k START-END [-k START-END ...] [-o OUT] [options]\n"
+          "  easy-cut merge INPUT1 INPUT2 [...] [-o OUT] [-r] [options]\n"
+          "  easy-cut info  INPUT [...]\n\n"
+          "cut options:\n"
+          "  -s, --start TIME      start time (default: beginning)\n"
+          "  -e, --end TIME        end time (default: end of file)\n"
+          "  -d, --duration TIME   length instead of --end\n"
+          "  -k, --keep A-B        keep a range; repeat to keep several, joined in order\n"
+          "  -a, --accurate        re-encode for frame-exact cuts (slower)\n\n"
+          "merge options:\n"
+          "  -r, --reencode        always re-encode (automatic when inputs don't match)\n"
+          "  When re-encoding, the output takes the first file's resolution and frame rate\n"
+          "  (H.264/AAC, 48 kHz stereo); put the file whose format you want first.\n\n"
+          "common options:\n"
+          "  -o, --output FILE     output file (default: <input>_cut / <first>_merged)\n"
+          "  -y, --yes             overwrite output if it exists\n"
+          "      --crf N           quality when re-encoding, lower = better (default 20)\n"
+          "      --preset NAME     x264 preset when re-encoding (default veryfast)\n"
+          "  -v, --verbose         show ffmpeg commands and output\n"
+          "  -h, --help            show this help\n"
+          "      --version         show version\n\n"
+          "Times: seconds (90), MM:SS (1:30) or HH:MM:SS.ms (00:01:30.5).\n"
+          "A range may leave out either side: '-k 5:00-' keeps from 5:00 to the end.\n";
+}
+
+int main(int argc, char** argv) {
+    std::vector<std::string> args(argv + 1, argv + argc);
+    try {
+        if (args.empty()) {
+            usage(std::cerr);
+            return 2;
+        }
+        if (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+            usage(std::cout);
+            return 0;
+        }
+        if (args[0] == "--version") {
+            std::cout << "easy-cut " << VERSION << "\n";
+            return 0;
+        }
+
+        std::string command = args[0];
+        if (command != "cut" && command != "merge" && command != "info")
+            throw Error("unknown command '" + command + "' (try: cut, merge, info)");
+
+        CutArgs cut;
+        MergeArgs merge;
+        std::vector<std::string> positional;
+        EncodeOpts enc;
+        std::string output;
+        bool overwrite = false;
+
+        for (size_t i = 1; i < args.size(); ++i) {
+            const std::string& a = args[i];
+            auto value = [&]() -> std::string {
+                if (i + 1 >= args.size()) throw Error("option " + a + " needs a value");
+                return args[++i];
+            };
+            if (a == "-h" || a == "--help") { usage(std::cout); return 0; }
+            else if (a == "-v" || a == "--verbose") g_verbose = true;
+            else if (a == "-o" || a == "--output") output = value();
+            else if (a == "-y" || a == "--yes") overwrite = true;
+            else if (a == "--crf") {
+                std::string v = value();
+                if (!std::regex_match(v, std::regex(R"(\d+)"))) throw Error("--crf needs a number");
+                enc.crf = std::stoi(v);
+            }
+            else if (a == "--preset") enc.preset = value();
+            else if (command == "cut" && (a == "-s" || a == "--start")) cut.start = parse_time(value());
+            else if (command == "cut" && (a == "-e" || a == "--end")) cut.end = parse_time(value());
+            else if (command == "cut" && (a == "-d" || a == "--duration")) cut.duration = parse_time(value());
+            else if (command == "cut" && (a == "-k" || a == "--keep")) cut.keep.push_back(parse_range(value()));
+            else if (command == "cut" && (a == "-a" || a == "--accurate")) cut.accurate = true;
+            else if (command == "merge" && (a == "-r" || a == "--reencode")) merge.reencode = true;
+            else if (a.size() > 1 && a[0] == '-' && a != "-") throw Error("unknown option '" + a + "' for " + command);
+            else positional.push_back(a);
+        }
+
+        require_ffmpeg();
+
+        if (command == "cut") {
+            if (positional.size() != 1) throw Error("cut needs exactly one input file");
+            cut.input = positional[0];
+            cut.output = output;
+            cut.overwrite = overwrite;
+            cut.enc = enc;
+            cmd_cut(cut);
+        } else if (command == "merge") {
+            merge.inputs = positional;
+            merge.output = output;
+            merge.overwrite = overwrite;
+            merge.enc = enc;
+            cmd_merge(merge);
+        } else {
+            if (positional.empty()) throw Error("info needs at least one file");
+            cmd_info(positional);
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "easy-cut: error: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}

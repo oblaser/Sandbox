@@ -1,0 +1,85 @@
+# CLAUDE.md
+
+Guidance for Claude (or any AI coding assistant) working on this repository.
+
+## Project
+
+`easy-cut` is a small C++17 command-line tool that cuts and merges video files.
+It does not link FFmpeg's C libraries. Instead it builds argument lists and runs the
+`ffmpeg` / `ffprobe` executables found on PATH.
+
+- Single source file: `main.cpp` (~600 lines). Keep it single-file unless it
+  grows well past ~1,000 lines. Then split along the existing sections
+  (process utils, probing, cut, merge, CLI) and use this layout:
+  - source files go into `src/`
+  - the makefile goes into `build/make/`
+  - a Visual Studio project, if one is added, goes into `build/vs/`
+- No third-party dependencies: standard library only (no JSON lib, no CLI-parsing lib).
+- Commands: `cut`, `merge`, `info`. The help text lives in `usage()` in main.cpp.
+
+## Build & test
+
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -o easy-cut main.cpp
+```
+
+```batch
+:: MSVC, from a Developer Command Prompt
+cl /nologo /std:c++17 /O2 /EHsc /W4 main.cpp /Fe:easy-cut.exe
+```
+
+The build must stay warning-free with `-Wall -Wextra` (GCC/Clang) and `/W4` (MSVC).
+Keep the compiler commands in `readme.md` ("Build & Install") in sync with these.
+
+There is no test suite yet. Test by hand with the clips from `./gen-test-vid.sh` (written to
+`videos/`, git-ignored). It makes a 720p/30 fps clip with audio, a 1080p/25 fps clip with audio,
+and a 360p clip without audio whose name contains a space and a quote:
+
+```sh
+./gen-test-vid.sh
+cd videos
+../easy-cut cut step-720p.mp4 -s 0:05 -e 0:12 -o cut.mp4
+../easy-cut cut step-720p.mp4 -k 0-3 -k 10-14 -k 170- -o multi.mp4
+../easy-cut merge step-720p.mp4 smooth-1080p.mp4 "it's silent 360p.mp4" -o merged.mp4
+ffprobe -v error -show_entries format=duration -of csv=p=0 merged.mp4
+```
+
+When a new case needs a test clip, add it to `gen-test-vid.sh` and to the table in `readme.md`.
+
+Always test file names with spaces and with quotes, mismatched merge inputs, and
+inputs without audio.
+
+## Design decisions (keep these unless asked to change them)
+
+- **Lossless by default.** `cut` uses `-c copy`, so cuts snap to keyframes.
+  `--accurate` re-encodes (libx264 + AAC, `--crf` default 20, `--preset` default `veryfast`).
+- **Merge picks its own strategy.** If the `signature()` fields match across inputs
+  (video codec, size, pix_fmt, frame rate; audio codec, rate, channels), it uses the
+  concat demuxer with stream copy. Otherwise it uses the concat filter. Every input is
+  scaled/padded to the first file's size and frame rate, and inputs without audio get
+  `anullsrc` silence. `difference()` tells the user why it is re-encoding.
+- **Multi-range cuts** (`-k` repeated) cut each part into a temp dir, then concat-copy the parts.
+- **Running processes:** every command goes through `join_cmd()` / `quote_arg()`, then
+  `popen`. Never build a command string by hand: always pass a `std::vector<std::string>`
+  of arguments so the quoting stays correct. POSIX uses single quotes; Windows uses
+  double quotes plus an outer pair for cmd.exe.
+- **Probing:** `ffprobe -of flat` is parsed with regexes into `MediaInfo`.
+  Add new fields to the `-show_entries` list in `probe()`.
+- **Errors:** throw `Error` with a message the user can act on. `main` prints
+  `easy-cut: error: …` and exits 1. ffmpeg failures show the last 15 log lines;
+  `-v` streams the full output and prints the command.
+- **Safety:** never overwrite an existing output without `-y`.
+
+## Conventions
+
+- C++17, 4-space indent, ~100-column lines, `snake_case` functions, `PascalCase` structs.
+- Output wording: short, lowercase error messages; status lines like
+  `Cutting X -> Y  [mode]` / `Done: Y`.
+- Keep `usage()` and `readme.md` in sync when adding or changing options.
+
+## Ideas not yet done
+
+- Optional build that links libavformat/libavcodec for a single binary with no ffmpeg needed
+- `split` command (into N parts or every N seconds)
+- Automated tests (e.g. a shell script, run with CTest)
+- A Windows process runner built on CreateProcess instead of `_popen`
