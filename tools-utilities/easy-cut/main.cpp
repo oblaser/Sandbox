@@ -26,6 +26,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
+#include <io.h>
 #else
 #include <cerrno>
 #include <cstring>
@@ -43,6 +44,54 @@ static bool g_verbose = false;
 struct Error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+// ------------------------------------------------------------ terminal colours
+//
+// Only the prefixes are coloured ("easy-cut: error:", "easy-cut: warning:", "Done:"). Colour is
+// on per stream when it is a terminal, unless NO_COLOR is set or --no-color is given.
+
+static bool g_color_out = false, g_color_err = false;  // set by init_color()
+
+enum class Color { red, yellow, green };
+
+// Wraps s in a bright ANSI colour if `on`.
+static std::string paint(const std::string& s, Color c, bool on) {
+    if (!on) return s;
+    const char* code = c == Color::red ? "\033[91m" : c == Color::yellow ? "\033[93m" : "\033[92m";
+    return code + s + "\033[0m";
+}
+
+#ifdef _WIN32
+
+// NOT TESTED: the Windows code path has not been built or run yet.
+static bool enable_vt(DWORD std_handle) {
+    HANDLE h = GetStdHandle(std_handle);
+    DWORD mode = 0;
+    if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false;
+    return SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+}
+
+static void init_color(bool disabled) {
+    const char* nc = std::getenv("NO_COLOR");
+    if (disabled || (nc && *nc)) return;
+    g_color_out = _isatty(_fileno(stdout)) && enable_vt(STD_OUTPUT_HANDLE);
+    g_color_err = _isatty(_fileno(stderr)) && enable_vt(STD_ERROR_HANDLE);
+}
+
+#else
+
+static void init_color(bool disabled) {
+    const char* nc = std::getenv("NO_COLOR");
+    if (disabled || (nc && *nc)) return;
+    g_color_out = isatty(STDOUT_FILENO);
+    g_color_err = isatty(STDERR_FILENO);
+}
+
+#endif
+
+[[maybe_unused]] static void warn(const std::string& msg) {
+    std::cerr << paint("easy-cut: warning:", Color::yellow, g_color_err) << " " << msg << "\n";
+}
 
 // ------------------------------------------------------------ process utils
 //
@@ -498,7 +547,7 @@ static void cmd_cut(CutArgs a) {
         }
         concat_copy(parts, out);
     }
-    std::cout << "Done: " << out << "\n";
+    std::cout << paint("Done:", Color::green, g_color_out) << " " << out << "\n";
 }
 
 // ------------------------------------------------------------ merge
@@ -584,7 +633,7 @@ static void cmd_merge(const MergeArgs& a) {
 
     if (reencode) concat_reencode(infos, out, a.enc);
     else concat_copy(a.inputs, out);
-    std::cout << "Done: " << out << "\n";
+    std::cout << paint("Done:", Color::green, g_color_out) << " " << out << "\n";
 }
 
 // ------------------------------------------------------------ info
@@ -639,7 +688,8 @@ static void usage(std::ostream& os) {
           "      --crf N           quality when re-encoding, lower = better (default 20)\n"
           "      --preset NAME     x264 preset when re-encoding (default veryfast)\n"
           "  -v, --verbose         show ffmpeg commands and output\n"
-          "  -h, --help            show this help\n"
+          "      --no-color        no coloured output (also: NO_COLOR env var)\n"
+          "  -h, --help           show this help\n"
           "      --version         show version\n\n"
           "Times: seconds (90), MM:SS (1:30) or HH:MM:SS.ms (00:01:30.5).\n"
           "A range may leave out either side: '-k 5:00-' keeps from 5:00 to the end.\n";
@@ -647,6 +697,8 @@ static void usage(std::ostream& os) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
+    // Before parsing, so errors thrown while parsing already respect --no-color.
+    init_color(std::find(args.begin(), args.end(), "--no-color") != args.end());
     try {
         if (args.empty()) {
             usage(std::cerr);
@@ -682,6 +734,7 @@ int main(int argc, char** argv) {
             else if (a == "-v" || a == "--verbose") g_verbose = true;
             else if (a == "-o" || a == "--output") output = value();
             else if (a == "-y" || a == "--yes") overwrite = true;
+            else if (a == "--no-color") {}  // handled by init_color() before parsing
             else if (a == "--crf") {
                 std::string v = value();
                 if (!std::regex_match(v, std::regex(R"(\d+)"))) throw Error("--crf needs a number");
@@ -718,7 +771,7 @@ int main(int argc, char** argv) {
             cmd_info(positional);
         }
     } catch (const std::exception& e) {
-        std::cerr << "easy-cut: error: " << e.what() << "\n";
+        std::cerr << paint("easy-cut: error:", Color::red, g_color_err) << " " << e.what() << "\n";
         return 1;
     }
     return 0;

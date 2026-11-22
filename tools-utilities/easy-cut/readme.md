@@ -53,6 +53,7 @@ Use `-v` to see the exact ffmpeg commands easy-cut runs.
     --crf N           re-encode quality, lower = better (default 20)
     --preset NAME     x264 preset (default veryfast)
 -v, --verbose         show ffmpeg commands and output
+    --no-color        no coloured output (also: NO_COLOR env var)
 ```
 
 

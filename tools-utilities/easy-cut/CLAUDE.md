@@ -79,6 +79,9 @@ inputs without audio.
 - C++17, 4-space indent, ~100-column lines, `snake_case` functions, `PascalCase` structs.
 - Output wording: short, lowercase error messages; status lines like
   `Cutting X -> Y  [mode]` / `Done: Y`.
+- Colour: errors print a bright red prefix, warnings (via `warn()`) a bright yellow one,
+  `Done:` bright green. Only the prefix is coloured, only on a terminal, and it is off with
+  `--no-color` / `NO_COLOR`.
 - Keep `usage()` and `readme.md` in sync when adding or changing options.
 
 ## Ideas not yet done

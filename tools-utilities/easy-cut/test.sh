@@ -1,4 +1,7 @@
 #!/bin/sh
+set -e
+
+mkdir -p out
 
 ./easy-cut cut videos/step-720p.mp4 -s 3 -e 00:10 -o out/00.mp4
 
