@@ -8,8 +8,10 @@ Guidance for Claude (or any AI coding assistant) working on this repository.
 It does not link FFmpeg's C libraries. Instead it builds argument lists and runs the
 `ffmpeg` / `ffprobe` executables found on PATH.
 
-- Single source file: `main.cpp` (~930 lines). Keep it single-file unless it
-  grows well past ~1,000 lines. Then split along the existing sections
+- Single source file: `main.cpp` (~930 lines). There is no line count that triggers a split:
+  never propose splitting for length alone. Every plan must give, for each file it touches,
+  the current and new line count or the delta (e.g. `main.cpp: 927 → 990 (+63)`), so the user
+  can decide. If a split is ever decided, split along the existing sections
   (process utils, probing, cut, merge, rma/extract-audio, CLI) and use this layout:
   - source files go into `src/`
   - the makefile goes into `build/make/`

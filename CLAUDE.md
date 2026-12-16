@@ -12,6 +12,14 @@ This repository is a collection of small tests, experiments, and tools that aren
   run, and style conventions; those take precedence over this file.
 - Directories that only group projects (e.g. `tools-utilities/`, `archive/`) are not projects themselves.
 
+## Project CLAUDE.md files
+
+Project-specific instructions belong in that project's `CLAUDE.md`, not in this file and not in Claude's machine-local
+memory. Keep this list up to date when adding or removing a project `CLAUDE.md`:
+
+- [`tools-utilities/easy-cut/CLAUDE.md`](tools-utilities/easy-cut/CLAUDE.md): C++17 video cut/merge tool (wraps
+  `ffmpeg`)
+
 ## Working here
 
 - Keep changes scoped to the project you are working on; don't refactor across unrelated projects.
