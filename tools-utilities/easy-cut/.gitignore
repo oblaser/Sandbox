@@ -1,7 +1,4 @@
 
-*.mkv
-*.mp4
-
 # any directories (directories are only used for test files)
 */
 

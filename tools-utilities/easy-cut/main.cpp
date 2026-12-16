@@ -38,7 +38,7 @@ extern char** environ;
 
 namespace fs = std::filesystem;
 
-static const char* VERSION = "0.1.0";
+static const char* VERSION = "0.1.1";
 static bool g_verbose = false;
 
 struct Error : std::runtime_error {
@@ -89,7 +89,7 @@ static void init_color(bool disabled) {
 
 #endif
 
-[[maybe_unused]] static void warn(const std::string& msg) {
+static void warn(const std::string& msg) {
     std::cerr << paint("easy-cut: warning:", Color::yellow, g_color_err) << " " << msg << "\n";
 }
 
@@ -435,9 +435,12 @@ static bool is_mp4_like(const std::string& p) {
     return ext == ".mp4" || ext == ".mov" || ext == ".m4v";
 }
 
-static std::string default_output(const std::string& input, const std::string& tag) {
+// <dir>/<stem>_<tag><ext>; ext defaults to the input's extension.
+static std::string default_output(const std::string& input, const std::string& tag,
+                                  const std::string& ext = "") {
     fs::path p(input);
-    return (p.parent_path() / (p.stem().string() + "_" + tag + p.extension().string())).string();
+    std::string e = ext.empty() ? p.extension().string() : ext;
+    return (p.parent_path() / (p.stem().string() + "_" + tag + e)).string();
 }
 
 static void check_output(const std::string& out, bool overwrite) {
@@ -636,6 +639,81 @@ static void cmd_merge(const MergeArgs& a) {
     std::cout << paint("Done:", Color::green, g_color_out) << " " << out << "\n";
 }
 
+// ------------------------------------------------------------ remove audio / extract audio
+//
+// Both commands only rewrite the container: the kept streams are stream-copied, bit for bit.
+
+static void cmd_rma(const std::string& input, const std::string& output, bool overwrite) {
+    MediaInfo info = probe(input);
+    if (!info.first("video")) throw Error(input + " has no video stream");
+    if (!info.first("audio")) throw Error(input + " has no audio stream (nothing to remove)");
+
+    std::string out = output.empty() ? default_output(input, "noaudio") : output;
+    check_output(out, overwrite);
+
+    std::cout << "Removing audio " << input << " -> " << out << "  [stream copy (lossless)]\n";
+    // keep every stream (video, subtitles, ...) except audio
+    std::vector<std::string> cmd = {"ffmpeg", "-hide_banner", "-y", "-i", input,
+                                    "-map", "0", "-map", "-0:a", "-c", "copy"};
+    if (is_mp4_like(out)) cmd.insert(cmd.end(), {"-movflags", "+faststart"});
+    cmd.push_back(out);
+    run_ffmpeg(cmd);
+    std::cout << paint("Done:", Color::green, g_color_out) << " " << out << "\n";
+}
+
+// The natural file extension for an audio codec, so stream copy works without a re-encode.
+static std::string audio_ext(const std::string& codec) {
+    static const std::map<std::string, std::string> ext = {
+        {"aac", ".m4a"},   {"alac", ".m4a"}, {"mp3", ".mp3"},  {"opus", ".opus"},
+        {"vorbis", ".ogg"}, {"flac", ".flac"}, {"ac3", ".ac3"}, {"eac3", ".eac3"},
+    };
+    if (codec.rfind("pcm_", 0) == 0) return ".wav";
+    auto it = ext.find(codec);
+    return it == ext.end() ? ".mka" : it->second;  // Matroska takes almost any codec
+}
+
+static void cmd_extract_audio(const std::string& input, const std::string& output,
+                              bool overwrite, std::optional<int> track) {
+    MediaInfo info = probe(input);
+    std::vector<const Stream*> audio;
+    for (const auto& s : info.streams)
+        if (s.get("codec_type") == "audio") audio.push_back(&s);
+    if (audio.empty()) throw Error(input + " has no audio stream");
+
+    int n = track.value_or(1);
+    int count = static_cast<int>(audio.size());
+    if (n > count)
+        throw Error(input + " has only " + std::to_string(count) + " audio track" +
+                    (count == 1 ? "" : "s"));
+    if (count > 1 && !track)
+        warn(input + " has " + std::to_string(count) +
+             " audio tracks, using track 1 (pick another with --track N)");
+
+    std::string codec = audio[n - 1]->get("codec_name");
+    std::string ext = audio_ext(codec);
+    std::string out = output.empty() ? default_output(input, "audio", ext) : output;
+    check_output(out, overwrite);
+
+    std::cout << "Extracting audio " << input << " -> " << out << "  [stream copy (lossless), "
+              << codec << (count > 1 ? ", track " + std::to_string(n) : "") << "]\n";
+    std::vector<std::string> cmd = {"ffmpeg", "-hide_banner", "-y", "-i", input,
+                                    "-map", "0:a:" + std::to_string(n - 1),
+                                    "-vn", "-sn", "-dn", "-c", "copy"};
+    if (is_mp4_like(out) || fs::path(out).extension() == ".m4a")
+        cmd.insert(cmd.end(), {"-movflags", "+faststart"});
+    cmd.push_back(out);
+    try {
+        run_ffmpeg(cmd);
+    } catch (const Error& e) {
+        std::string msg = e.what();
+        if (fs::path(out).extension().string() != ext)
+            msg += std::string(msg.back() == '\n' ? "" : " ") + "(the audio is " + codec +
+                   "; try -o name" + ext + ")";
+        throw Error(msg);
+    }
+    std::cout << paint("Done:", Color::green, g_color_out) << " " << out << "\n";
+}
+
 // ------------------------------------------------------------ info
 
 static void cmd_info(const std::vector<std::string>& inputs) {
@@ -671,7 +749,9 @@ static void usage(std::ostream& os) {
           "  easy-cut cut   INPUT [-s START] [-e END | -d DURATION] [-o OUT] [options]\n"
           "  easy-cut cut   INPUT -k START-END [-k START-END ...] [-o OUT] [options]\n"
           "  easy-cut merge INPUT1 INPUT2 [...] [-o OUT] [-r] [options]\n"
-          "  easy-cut info  INPUT [...]\n\n"
+          "  easy-cut info  INPUT [...]\n"
+          "  easy-cut rma   INPUT [-o OUT]\n"
+          "  easy-cut extract-audio INPUT [--track N] [-o OUT]     (short: xaud)\n\n"
           "cut options:\n"
           "  -s, --start TIME      start time (default: beginning)\n"
           "  -e, --end TIME        end time (default: end of file)\n"
@@ -682,8 +762,14 @@ static void usage(std::ostream& os) {
           "  -r, --reencode        always re-encode (automatic when inputs don't match)\n"
           "  When re-encoding, the output takes the first file's resolution and frame rate\n"
           "  (H.264/AAC, 48 kHz stereo); put the file whose format you want first.\n\n"
+          "rma / extract-audio:\n"
+          "  rma removes the audio and keeps the video; extract-audio keeps one audio track.\n"
+          "  Lossless: the kept streams are copied unchanged, only the container is rewritten.\n"
+          "  extract-audio picks the file type from the audio codec (aac -> .m4a, mp3 -> .mp3, ...).\n"
+          "      --track N         audio track to extract, 1 = first (default 1)\n\n"
           "common options:\n"
-          "  -o, --output FILE     output file (default: <input>_cut / <first>_merged)\n"
+          "  -o, --output FILE     output file (default: <input>_cut / <first>_merged /\n"
+          "                        <input>_noaudio / <input>_audio.<ext>)\n"
           "  -y, --yes             overwrite output if it exists\n"
           "      --crf N           quality when re-encoding, lower = better (default 20)\n"
           "      --preset NAME     x264 preset when re-encoding (default veryfast)\n"
@@ -714,11 +800,15 @@ int main(int argc, char** argv) {
         }
 
         std::string command = args[0];
-        if (command != "cut" && command != "merge" && command != "info")
-            throw Error("unknown command '" + command + "' (try: cut, merge, info)");
+        if (command == "xaud") command = "extract-audio";  // short alias
+        if (command != "cut" && command != "merge" && command != "info" && command != "rma" &&
+            command != "extract-audio")
+            throw Error("unknown command '" + command +
+                        "' (try: cut, merge, info, rma, extract-audio)");
 
         CutArgs cut;
         MergeArgs merge;
+        std::optional<int> track;
         std::vector<std::string> positional;
         EncodeOpts enc;
         std::string output;
@@ -747,6 +837,12 @@ int main(int argc, char** argv) {
             else if (command == "cut" && (a == "-k" || a == "--keep")) cut.keep.push_back(parse_range(value()));
             else if (command == "cut" && (a == "-a" || a == "--accurate")) cut.accurate = true;
             else if (command == "merge" && (a == "-r" || a == "--reencode")) merge.reencode = true;
+            else if (command == "extract-audio" && a == "--track") {
+                std::string v = value();
+                if (!std::regex_match(v, std::regex(R"(\d+)")) || std::stoi(v) < 1)
+                    throw Error("--track needs a number from 1 up");
+                track = std::stoi(v);
+            }
             else if (a.size() > 1 && a[0] == '-' && a != "-") throw Error("unknown option '" + a + "' for " + command);
             else positional.push_back(a);
         }
@@ -766,6 +862,10 @@ int main(int argc, char** argv) {
             merge.overwrite = overwrite;
             merge.enc = enc;
             cmd_merge(merge);
+        } else if (command == "rma" || command == "extract-audio") {
+            if (positional.size() != 1) throw Error(command + " needs exactly one input file");
+            if (command == "rma") cmd_rma(positional[0], output, overwrite);
+            else cmd_extract_audio(positional[0], output, overwrite, track);
         } else {
             if (positional.empty()) throw Error("info needs at least one file");
             cmd_info(positional);

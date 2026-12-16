@@ -1,6 +1,6 @@
 # easy-cut
 
-A small C++17 command-line tool for cutting and merging video files. It runs `ffmpeg`/`ffprobe` for you and picks
+A small C++17 command-line tool for cutting and merging video files, and for removing or extracting their audio. It runs `ffmpeg`/`ffprobe` for you and picks
 sensible defaults, so you don't have to remember ffmpeg's flags.
 
 
@@ -25,6 +25,13 @@ easy-cut merge intro.mp4 main.mp4 outro.mp4 -o final.mp4
 
 # show duration / codecs / resolution
 easy-cut info *.mp4
+
+# remove the audio, video stays untouched -> talk_noaudio.mp4
+easy-cut rma talk.mp4
+
+# extract the audio without re-encoding -> talk_audio.m4a (extension follows the codec)
+easy-cut extract-audio talk.mp4
+easy-cut xaud movie.mkv --track 2 -o commentary.m4a   # xaud = short for extract-audio
 ```
 
 Times can be written as seconds (`90`), `MM:SS` (`1:30`) or `HH:MM:SS.ms` (`00:01:30.5`).
@@ -40,6 +47,8 @@ Times can be written as seconds (`90`), `MM:SS` (`1:30`) or `HH:MM:SS.ms` (`00:0
 | `merge` (matching files)  | **stream copy** with ffmpeg's concat demuxer | Lossless and fast.                                                                                                                                                                                                                                                                 |
 | `merge` (different files) | re-encode with the concat filter             | Done automatically. easy-cut prints what differs, then scales/pads every file to the first file's resolution and frame rate, and adds silence for files without audio. Output is always H.264/AAC (48 kHz stereo), so put the file whose resolution and frame rate you want first. |
 | `info`                    | read-only: runs `ffprobe`                    | Prints duration, file size and container, plus codec, resolution, frame rate and pixel format for video, and codec, sample rate and channels for audio.                                                                                                                            |
+| `rma`                     | **stream copy**: drops the audio             | The video (and subtitles) are copied bit for bit; only the container is rewritten.                                                                                                                                                                                                 |
+| `extract-audio` (`xaud`)  | **stream copy**: drops the video             | Extracts one audio track (`--track N`, default the first) unchanged. The default file type follows the codec: AAC/ALAC `.m4a`, MP3 `.mp3`, Opus `.opus`, Vorbis `.ogg`, FLAC `.flac`, PCM `.wav`, others `.mka`.                                                                   |
 
 Use `-v` to see the exact ffmpeg commands easy-cut runs.
 
@@ -48,10 +57,12 @@ Use `-v` to see the exact ffmpeg commands easy-cut runs.
 ## Options
 
 ```
--o, --output FILE     output file (default: <input>_cut.<ext> / <first>_merged.<ext>)
+-o, --output FILE     output file (default: <input>_cut.<ext> / <first>_merged.<ext> /
+                      <input>_noaudio.<ext> / <input>_audio.<codec ext>)
 -y, --yes             overwrite output
     --crf N           re-encode quality, lower = better (default 20)
     --preset NAME     x264 preset (default veryfast)
+    --track N         extract-audio: audio track to extract, 1 = first (default 1)
 -v, --verbose         show ffmpeg commands and output
     --no-color        no coloured output (also: NO_COLOR env var)
 ```
@@ -70,7 +81,7 @@ Use `-v` to see the exact ffmpeg commands easy-cut runs.
 
 ### GCC
 ```sh
-g++ -std=c++17 -O2 -o easy-cut main.cpp && sudo cp easy-cut /usr/local/bin/
+g++ -std=c++17 -O2 -Wall -Wextra -o easy-cut main.cpp && sudo cp easy-cut /usr/local/bin/
 ```
 
 ### MSVC
@@ -78,7 +89,7 @@ g++ -std=c++17 -O2 -o easy-cut main.cpp && sudo cp easy-cut /usr/local/bin/
 
 Run from a Developer Command Prompt for Visual Studio:
 ```batch
-cl /nologo /std:c++17 /O2 /EHsc main.cpp /Fe:easy-cut.exe
+cl /nologo /std:c++17 /O2 /EHsc /W4 main.cpp /Fe:easy-cut.exe
 ```
 Then copy `easy-cut.exe` to a folder that is on your `PATH`.
 
@@ -90,10 +101,11 @@ Then copy `easy-cut.exe` to a folder that is on your `PATH`.
 ./gen-test-vid.sh
 ```
 
-Creates three test clips in `videos/`:
+Creates four test clips in `videos/`:
 
-| File                   | Video                                   | Audio  | Useful for                                           |
-|------------------------|-----------------------------------------|--------|------------------------------------------------------|
-| `step-720p.mp4`        | 1280x720, 30 fps, colour step every 5 s | 200 Hz | seeing where cuts snap to keyframes (one per second) |
-| `smooth-1080p.mp4`     | 1920x1080, 25 fps, smooth colour fade   | 300 Hz | merging files with a different size and frame rate   |
-| `it's silent 360p.mp4` | 640x360, 30 fps, 30 s                   | none   | inputs without audio; spaces and quotes in names     |
+| File                   | Video                                   | Audio                   | Useful for                                           |
+|------------------------|-----------------------------------------|-------------------------|------------------------------------------------------|
+| `step-720p.mp4`        | 1280x720, 30 fps, colour step every 5 s | 200 Hz                  | seeing where cuts snap to keyframes (one per second) |
+| `smooth-1080p.mp4`     | 1920x1080, 25 fps, smooth colour fade   | 300 Hz                  | merging files with a different size and frame rate   |
+| `it's silent 360p.mp4` | 640x360, 30 fps, 30 s                   | none                    | inputs without audio; spaces and quotes in names     |
+| `two-audio.mkv`        | 1280x720, 30 fps, 20 s                  | AAC 200 Hz + AC3 400 Hz | `extract-audio --track`, codec-based extension       |

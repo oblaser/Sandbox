@@ -8,14 +8,15 @@ Guidance for Claude (or any AI coding assistant) working on this repository.
 It does not link FFmpeg's C libraries. Instead it builds argument lists and runs the
 `ffmpeg` / `ffprobe` executables found on PATH.
 
-- Single source file: `main.cpp` (~600 lines). Keep it single-file unless it
+- Single source file: `main.cpp` (~880 lines). Keep it single-file unless it
   grows well past ~1,000 lines. Then split along the existing sections
-  (process utils, probing, cut, merge, CLI) and use this layout:
+  (process utils, probing, cut, merge, rma/extract-audio, CLI) and use this layout:
   - source files go into `src/`
   - the makefile goes into `build/make/`
   - a Visual Studio project, if one is added, goes into `build/vs/`
 - No third-party dependencies: standard library only (no JSON lib, no CLI-parsing lib).
-- Commands: `cut`, `merge`, `info`. The help text lives in `usage()` in main.cpp.
+- Commands: `cut`, `merge`, `info`, `rma` (remove audio), `extract-audio` (alias `xaud`; keeps
+  only the audio). The help text lives in `usage()` in main.cpp.
 
 ## Build & test
 
@@ -33,7 +34,10 @@ Keep the compiler commands in `readme.md` ("Build & Install") in sync with these
 
 There is no test suite yet. Test by hand with the clips from `./gen-test-vid.sh` (written to
 `videos/`, git-ignored). It makes a 720p/30 fps clip with audio, a 1080p/25 fps clip with audio,
-and a 360p clip without audio whose name contains a space and a quote:
+a 360p clip without audio whose name contains a space and a quote, and a 720p `.mkv` with
+two audio tracks (AAC + AC3). `./test.sh` runs a set of cases from the project root and stops
+at the first failure; it writes to `out/`, which must be empty (outputs are not overwritten).
+By hand:
 
 ```sh
 ./gen-test-vid.sh
@@ -58,6 +62,10 @@ inputs without audio.
   concat demuxer with stream copy. Otherwise it uses the concat filter. Every input is
   scaled/padded to the first file's size and frame rate, and inputs without audio get
   `anullsrc` silence. `difference()` tells the user why it is re-encoding.
+- **`rma` / `extract-audio` are stream copy only**, never re-encode: the kept streams stay
+  bit for bit.
+  `rma` maps `0` minus `0:a`; `extract-audio` maps one audio track (`--track N`, 1-based) and
+  picks the default output extension from the codec via `audio_ext()` (unknown codecs: `.mka`).
 - **Multi-range cuts** (`-k` repeated) cut each part into a temp dir, then concat-copy the parts.
 - **Running processes:** every command goes through `run_process(args, Output::…)`, which
   starts the program directly, never through a shell: `posix_spawnp` on POSIX,
