@@ -22,11 +22,13 @@ echo "it's silent 360p.mp4"
 ff -f lavfi -i "color=c=blue:size=640x360:rate=30:duration=30,hue=h='floor(t/5)*47',format=yuv420p" \
    -c:v libx264 -g 30 "it's silent 360p.mp4"
 
-# 720p 30 fps with two audio tracks: AAC 200 Hz (track 1) and AC3 400 Hz (track 2), for extract-audio --track
+# 720p 30 fps with two audio tracks: AAC 200 Hz (track 1, eng) and AC3 400 Hz (track 2, deu, titled), for extract-audio
+# --track and its default names; the title has a quote and a space
 echo "two-audio.mkv"
 ff -f lavfi -i "color=c=green:size=1280x720:rate=30:duration=20,format=yuv420p" \
    -f lavfi -i "sine=f=200:duration=20" -f lavfi -i "sine=f=400:duration=20" \
    -map 0 -map 1 -map 2 -c:v libx264 -g 30 -c:a:0 aac -b:a:0 64k -c:a:1 ac3 -b:a:1 128k \
-   -shortest two-audio.mkv
+   -metadata:s:a:0 language=eng -metadata:s:a:1 language=deu \
+   -metadata:s:a:1 "title=Director's Commentary" -shortest two-audio.mkv
 
 echo "Done: $(pwd)"

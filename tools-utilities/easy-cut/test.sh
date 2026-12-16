@@ -57,11 +57,22 @@ fails ./easy-cut xaud videos/two-audio.mkv --track 3 -o out/27.ac3
 fails ./easy-cut extract-audio videos/two-audio.mkv --track 0 -o out/28.ac3
 fails ./easy-cut cut videos/two-audio.mkv --track 2 -o out/29.mkv   # extract-audio-only option
 
-# default output names (written next to the input, so remove them again)
-rm -f videos/two-audio_noaudio.mkv videos/two-audio_audio.ac3
+# default output names (written next to the input, so remove them again):
+# _audio[N][-TITLE][-LANGUAGE], N only with several tracks, language "und" left out
+defaults="videos/two-audio_noaudio.mkv videos/step-720p_audio.m4a videos/two-audio_audio1-eng.m4a
+videos/two-audio_audio2-Director.s.Commentary-deu.ac3"
+rm -f $defaults
 ./easy-cut rma videos/two-audio.mkv
-./easy-cut extract-audio videos/two-audio.mkv --track 2
-ls videos/two-audio_noaudio.mkv videos/two-audio_audio.ac3
-rm -f videos/two-audio_noaudio.mkv videos/two-audio_audio.ac3
+./easy-cut extract-audio videos/step-720p.mp4
+./easy-cut extract-audio videos/two-audio.mkv
+./easy-cut xaud videos/two-audio.mkv --track 2
+ls $defaults
+rm -f $defaults
+
+# info numbers the audio tracks and shows language and title
+info=$(./easy-cut info videos/two-audio.mkv)
+echo "$info"
+echo "$info" | grep -q 'audio 1 .*\[eng\]'
+echo "$info" | grep -q "audio 2 .*\[deu\]  \"Director's Commentary\""
 
 echo "test.sh: all passed"

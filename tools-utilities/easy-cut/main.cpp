@@ -2,6 +2,7 @@
 // C++17, no dependencies besides the ffmpeg/ffprobe executables on PATH.
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -366,12 +367,25 @@ struct MediaInfo {
     }
 };
 
-// Parses ffprobe "-of flat" output, e.g.  streams.stream.0.codec_name="h264"
+// A value from ffprobe's flat output: quotes removed, \" \\ \` \$ unescaped.
+static std::string flat_value(const std::string& raw) {
+    if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"') return raw;
+    std::string v;
+    for (size_t i = 1; i + 1 < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 2 < raw.size()) ++i;
+        v += raw[i];
+    }
+    return v;
+}
+
+// Parses ffprobe "-of flat" output, e.g.  streams.stream.0.codec_name="h264".
+// Stream tags come in as e.g. "tags.title".
 static MediaInfo probe(const std::string& path) {
     if (!fs::is_regular_file(path)) throw Error("file not found: " + path);
     ProcResult r = run_process({"ffprobe", "-v", "error", "-of", "flat", "-show_entries",
                                 "format=duration,size,format_name:stream=codec_type,codec_name,"
-                                "width,height,pix_fmt,r_frame_rate,sample_rate,channels",
+                                "width,height,pix_fmt,r_frame_rate,sample_rate,channels"
+                                ":stream_tags=title,language",
                                 path},
                                Output::capture);
     if (r.code != 0) throw Error("could not read " + path);
@@ -379,17 +393,17 @@ static MediaInfo probe(const std::string& path) {
     MediaInfo info;
     info.path = path;
     std::istringstream is(r.output);
-    static const std::regex stream_re(R"(streams\.stream\.(\d+)\.(\w+)=\"?([^\"]*)\"?)");
-    static const std::regex format_re(R"(format\.(\w+)=\"?([^\"]*)\"?)");
+    static const std::regex stream_re(R"(streams\.stream\.(\d+)\.([\w.]+)=(.*))");
+    static const std::regex format_re(R"(format\.([\w.]+)=(.*))");
     std::smatch m;
     for (std::string line; std::getline(is, line);) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (std::regex_match(line, m, stream_re)) {
             size_t idx = std::stoul(m[1]);
             if (info.streams.size() <= idx) info.streams.resize(idx + 1);
-            info.streams[idx].f[m[2]] = m[3];
+            info.streams[idx].f[m[2]] = flat_value(m[3]);
         } else if (std::regex_match(line, m, format_re)) {
-            info.format[m[1]] = m[2];
+            info.format[m[1]] = flat_value(m[2]);
         }
     }
     return info;
@@ -672,6 +686,34 @@ static std::string audio_ext(const std::string& codec) {
     return it == ext.end() ? ".mka" : it->second;  // Matroska takes almost any codec
 }
 
+// Makes a tag value usable in a file name: letters, digits, '-', '_' and UTF-8 bytes are kept,
+// every other run of characters becomes one '.'; trimmed, at most 40 bytes.
+static std::string file_label(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c >= 0x80) out += static_cast<char>(c);
+        else if (!out.empty() && out.back() != '.') out += '.';
+    }
+    if (out.size() > 40) {
+        size_t n = 40;
+        while (n > 0 && (static_cast<unsigned char>(out[n]) & 0xC0) == 0x80) --n;  // UTF-8
+        out.resize(n);
+    }
+    while (!out.empty() && out.back() == '.') out.pop_back();
+    return out;
+}
+
+// The default-name tag for audio track n (1-based) of count: audio[N][-TITLE][-LANGUAGE].
+static std::string audio_tag(const Stream& s, int n, int count) {
+    std::string tag = "audio";
+    if (count > 1) tag += std::to_string(n);
+    std::string title = file_label(s.get("tags.title"));
+    std::string lang = s.get("tags.language") == "und" ? "" : file_label(s.get("tags.language"));
+    if (!title.empty()) tag += "-" + title;
+    if (!lang.empty()) tag += "-" + lang;
+    return tag;
+}
+
 static void cmd_extract_audio(const std::string& input, const std::string& output,
                               bool overwrite, std::optional<int> track) {
     MediaInfo info = probe(input);
@@ -691,7 +733,8 @@ static void cmd_extract_audio(const std::string& input, const std::string& outpu
 
     std::string codec = audio[n - 1]->get("codec_name");
     std::string ext = audio_ext(codec);
-    std::string out = output.empty() ? default_output(input, "audio", ext) : output;
+    std::string out =
+        output.empty() ? default_output(input, audio_tag(*audio[n - 1], n, count), ext) : output;
     check_output(out, overwrite);
 
     std::cout << "Extracting audio " << input << " -> " << out << "  [stream copy (lossless), "
@@ -719,6 +762,7 @@ static void cmd_extract_audio(const std::string& input, const std::string& outpu
 static void cmd_info(const std::vector<std::string>& inputs) {
     for (const auto& p : inputs) {
         MediaInfo i = probe(p);
+        int audio_no = 0;
         double mb = 0;
         try { mb = std::stod(i.format["size"]) / 1048576.0; } catch (...) {}
         std::cout << p << "\n"
@@ -731,9 +775,14 @@ static void cmd_info(const std::vector<std::string>& inputs) {
                 std::cout << "  video    : " << s.get("codec_name") << " " << s.get("width") << "x"
                           << s.get("height") << " @ " << s.get("r_frame_rate") << " fps  "
                           << s.get("pix_fmt") << "\n";
-            else if (t == "audio")
-                std::cout << "  audio    : " << s.get("codec_name") << " " << s.get("sample_rate")
-                          << " Hz " << s.get("channels") << " ch\n";
+            else if (t == "audio") {
+                std::string lang = s.get("tags.language"), title = s.get("tags.title");
+                std::cout << "  " << std::left << std::setw(9)
+                          << "audio " + std::to_string(++audio_no) << ": " << s.get("codec_name")
+                          << " " << s.get("sample_rate") << " Hz " << s.get("channels") << " ch"
+                          << (lang.empty() || lang == "und" ? "" : "  [" + lang + "]")
+                          << (title.empty() ? "" : "  \"" + title + "\"") << "\n";
+            }
             else if (!t.empty())
                 std::cout << "  " << std::left << std::setw(9) << t << ": " << s.get("codec_name")
                           << "\n";
@@ -769,7 +818,7 @@ static void usage(std::ostream& os) {
           "      --track N         audio track to extract, 1 = first (default 1)\n\n"
           "common options:\n"
           "  -o, --output FILE     output file (default: <input>_cut / <first>_merged /\n"
-          "                        <input>_noaudio / <input>_audio.<ext>)\n"
+          "                        <input>_noaudio / <input>_audio[N][-TITLE][-LANG].<ext>)\n"
           "  -y, --yes             overwrite output if it exists\n"
           "      --crf N           quality when re-encoding, lower = better (default 20)\n"
           "      --preset NAME     x264 preset when re-encoding (default veryfast)\n"

@@ -8,7 +8,7 @@ Guidance for Claude (or any AI coding assistant) working on this repository.
 It does not link FFmpeg's C libraries. Instead it builds argument lists and runs the
 `ffmpeg` / `ffprobe` executables found on PATH.
 
-- Single source file: `main.cpp` (~880 lines). Keep it single-file unless it
+- Single source file: `main.cpp` (~930 lines). Keep it single-file unless it
   grows well past ~1,000 lines. Then split along the existing sections
   (process utils, probing, cut, merge, rma/extract-audio, CLI) and use this layout:
   - source files go into `src/`
@@ -66,6 +66,9 @@ inputs without audio.
   bit for bit.
   `rma` maps `0` minus `0:a`; `extract-audio` maps one audio track (`--track N`, 1-based) and
   picks the default output extension from the codec via `audio_ext()` (unknown codecs: `.mka`).
+  Its default name is `<stem>_audio[N][-TITLE][-LANGUAGE]` (`audio_tag()`): `N` only with several
+  audio tracks, language `und` left out, tag values cleaned by `file_label()` (other characters
+  -> `.`, max 40 bytes).
 - **Multi-range cuts** (`-k` repeated) cut each part into a temp dir, then concat-copy the parts.
 - **Running processes:** every command goes through `run_process(args, Output::…)`, which
   starts the program directly, never through a shell: `posix_spawnp` on POSIX,
@@ -76,7 +79,8 @@ inputs without audio.
 - **Windows is not built or tested yet.** The `_WIN32` code paths (including `run_process`)
   have never been compiled or run. Treat them as a draft and say so when changing them.
 - **Probing:** `ffprobe -of flat` is parsed with regexes into `MediaInfo`.
-  Add new fields to the `-show_entries` list in `probe()`.
+  Add new fields to the `-show_entries` list in `probe()`. Stream tags are stored as
+  `tags.<name>` (e.g. `tags.language`); `flat_value()` strips the quotes and unescapes.
 - **Errors:** throw `Error` with a message the user can act on. `main` prints
   `easy-cut: error: …` and exits 1. ffmpeg failures show the last 15 log lines;
   `-v` streams the full output and prints the command.

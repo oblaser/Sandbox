@@ -24,12 +24,13 @@ easy-cut cut talk.mp4 -k 0:00-2:10 -k 5:45-12:00 -k 15:30- -o edited.mp4
 easy-cut merge intro.mp4 main.mp4 outro.mp4 -o final.mp4
 
 # show duration / codecs / resolution
-easy-cut info *.mp4
+easy-cut info *.mp4   # also lists each audio track's number, language and title
 
 # remove the audio, video stays untouched -> talk_noaudio.mp4
 easy-cut rma talk.mp4
 
-# extract the audio without re-encoding -> talk_audio.m4a (extension follows the codec)
+# extract the audio without re-encoding -> talk_audio.m4a (extension follows the codec;
+# with several tracks or tags e.g. movie_audio2-Commentary-deu.ac3)
 easy-cut extract-audio talk.mp4
 easy-cut xaud movie.mkv --track 2 -o commentary.m4a   # xaud = short for extract-audio
 ```
@@ -40,15 +41,15 @@ Times can be written as seconds (`90`), `MM:SS` (`1:30`) or `HH:MM:SS.ms` (`00:0
 
 ## How it works
 
-| Operation                 | Default                                      | Notes                                                                                                                                                                                                                                                                              |
-|---------------------------|----------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `cut`                     | **stream copy**: instant, no quality loss    | Cuts snap to the nearest keyframe, so they can be off by a fraction of a second. Use `--accurate` for frame-exact cuts.                                                                                                                                                            |
-| `cut --accurate`          | re-encode to H.264/AAC                       | Frame-exact. Slower. Quality is set with `--crf` (default 20).                                                                                                                                                                                                                     |
-| `merge` (matching files)  | **stream copy** with ffmpeg's concat demuxer | Lossless and fast.                                                                                                                                                                                                                                                                 |
-| `merge` (different files) | re-encode with the concat filter             | Done automatically. easy-cut prints what differs, then scales/pads every file to the first file's resolution and frame rate, and adds silence for files without audio. Output is always H.264/AAC (48 kHz stereo), so put the file whose resolution and frame rate you want first. |
-| `info`                    | read-only: runs `ffprobe`                    | Prints duration, file size and container, plus codec, resolution, frame rate and pixel format for video, and codec, sample rate and channels for audio.                                                                                                                            |
-| `rma`                     | **stream copy**: drops the audio             | The video (and subtitles) are copied bit for bit; only the container is rewritten.                                                                                                                                                                                                 |
-| `extract-audio` (`xaud`)  | **stream copy**: drops the video             | Extracts one audio track (`--track N`, default the first) unchanged. The default file type follows the codec: AAC/ALAC `.m4a`, MP3 `.mp3`, Opus `.opus`, Vorbis `.ogg`, FLAC `.flac`, PCM `.wav`, others `.mka`.                                                                   |
+| Operation                 | Default                                      | Notes                                                                                                                                                                                                                                                                                                                                                                                                                   |
+|---------------------------|----------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `cut`                     | **stream copy**: instant, no quality loss    | Cuts snap to the nearest keyframe, so they can be off by a fraction of a second. Use `--accurate` for frame-exact cuts.                                                                                                                                                                                                                                                                                                 |
+| `cut --accurate`          | re-encode to H.264/AAC                       | Frame-exact. Slower. Quality is set with `--crf` (default 20).                                                                                                                                                                                                                                                                                                                                                          |
+| `merge` (matching files)  | **stream copy** with ffmpeg's concat demuxer | Lossless and fast.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `merge` (different files) | re-encode with the concat filter             | Done automatically. easy-cut prints what differs, then scales/pads every file to the first file's resolution and frame rate, and adds silence for files without audio. Output is always H.264/AAC (48 kHz stereo), so put the file whose resolution and frame rate you want first.                                                                                                                                      |
+| `info`                    | read-only: runs `ffprobe`                    | Prints duration, file size and container, plus codec, resolution, frame rate and pixel format for video, and track number, codec, sample rate, channels, language and title for audio.                                                                                                                                                                                                                                  |
+| `rma`                     | **stream copy**: drops the audio             | The video (and subtitles) are copied bit for bit; only the container is rewritten.                                                                                                                                                                                                                                                                                                                                      |
+| `extract-audio` (`xaud`)  | **stream copy**: drops the video             | Extracts one audio track (`--track N`, default the first) unchanged. The default name is `<input>_audio[N][-TITLE][-LANGUAGE]`: `N` only if the file has several audio tracks, title and language from the track's tags (`und` is left out, unusual characters become `.`). The default file type follows the codec: AAC/ALAC `.m4a`, MP3 `.mp3`, Opus `.opus`, Vorbis `.ogg`, FLAC `.flac`, PCM `.wav`, others `.mka`. |
 
 Use `-v` to see the exact ffmpeg commands easy-cut runs.
 
@@ -58,7 +59,7 @@ Use `-v` to see the exact ffmpeg commands easy-cut runs.
 
 ```
 -o, --output FILE     output file (default: <input>_cut.<ext> / <first>_merged.<ext> /
-                      <input>_noaudio.<ext> / <input>_audio.<codec ext>)
+                      <input>_noaudio.<ext> / <input>_audio[N][-TITLE][-LANG].<codec ext>)
 -y, --yes             overwrite output
     --crf N           re-encode quality, lower = better (default 20)
     --preset NAME     x264 preset (default veryfast)
@@ -103,9 +104,9 @@ Then copy `easy-cut.exe` to a folder that is on your `PATH`.
 
 Creates four test clips in `videos/`:
 
-| File                   | Video                                   | Audio                   | Useful for                                           |
-|------------------------|-----------------------------------------|-------------------------|------------------------------------------------------|
-| `step-720p.mp4`        | 1280x720, 30 fps, colour step every 5 s | 200 Hz                  | seeing where cuts snap to keyframes (one per second) |
-| `smooth-1080p.mp4`     | 1920x1080, 25 fps, smooth colour fade   | 300 Hz                  | merging files with a different size and frame rate   |
-| `it's silent 360p.mp4` | 640x360, 30 fps, 30 s                   | none                    | inputs without audio; spaces and quotes in names     |
-| `two-audio.mkv`        | 1280x720, 30 fps, 20 s                  | AAC 200 Hz + AC3 400 Hz | `extract-audio --track`, codec-based extension       |
+| File                   | Video                                   | Audio                                       | Useful for                                                 |
+|------------------------|-----------------------------------------|---------------------------------------------|------------------------------------------------------------|
+| `step-720p.mp4`        | 1280x720, 30 fps, colour step every 5 s | 200 Hz                                      | seeing where cuts snap to keyframes (one per second)       |
+| `smooth-1080p.mp4`     | 1920x1080, 25 fps, smooth colour fade   | 300 Hz                                      | merging files with a different size and frame rate         |
+| `it's silent 360p.mp4` | 640x360, 30 fps, 30 s                   | none                                        | inputs without audio; spaces and quotes in names           |
+| `two-audio.mkv`        | 1280x720, 30 fps, 20 s                  | AAC 200 Hz (eng) + AC3 400 Hz (deu, titled) | `extract-audio --track`, default names from title/language |
