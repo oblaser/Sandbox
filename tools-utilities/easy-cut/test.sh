@@ -37,25 +37,30 @@ same_stream() {
 
 ./easy-cut rma videos/step-720p.mp4 -o out/10-noaudio.mp4
 same_stream videos/step-720p.mp4 0:v out/10-noaudio.mp4 0:v
-fails ./easy-cut rma videos/step-720p.mp4 -o out/10-noaudio.mp4   # exists, no -y
+fails ./easy-cut rma videos/step-720p.mp4 -o out/10-noaudio.mp4             # exists, no -y
+cp videos/step-720p.mp4 out/13-input.mp4
+fails ./easy-cut rma out/13-input.mp4 -o out/13-input.mp4 -y                # output is the input
+fails ./easy-cut cut out/13-input.mp4 -s 1 -o ./out/13-input.mp4 -y         # same file, other path
+fails ./easy-cut merge out/00.mp4 out/13-input.mp4 -o out/13-input.mp4 -y
+same_stream videos/step-720p.mp4 0:v out/13-input.mp4 0:v                   # input still intact
 ./easy-cut rma videos/step-720p.mp4 -o out/10-noaudio.mp4 -y
 ./easy-cut rma videos/two-audio.mkv -o "out/11 it's silent.mkv"
-fails ./easy-cut rma "videos/it's silent 360p.mp4" -o out/12.mp4   # no audio to remove
+fails ./easy-cut rma "videos/it's silent 360p.mp4" -o out/12.mp4            # no audio to remove
 
 ./easy-cut extract-audio videos/step-720p.mp4 -o out/20.m4a
 same_stream videos/step-720p.mp4 0:a out/20.m4a 0:a
 ./easy-cut extract-audio videos/step-720p.mp4 -o "out/21 it's audio.mka"
-fails ./easy-cut extract-audio videos/step-720p.mp4 -o out/22.mp3   # aac can't go into .mp3
-fails ./easy-cut extract-audio "videos/it's silent 360p.mp4" -o out/23.m4a   # no audio
-fails ./easy-cut rma out/20.m4a -o out/24.m4a   # no video
+fails ./easy-cut extract-audio videos/step-720p.mp4 -o out/22.mp3           # aac can't go into .mp3
+fails ./easy-cut extract-audio "videos/it's silent 360p.mp4" -o out/23.m4a  # no audio
+fails ./easy-cut rma out/20.m4a -o out/24.m4a                               # no video
 
-./easy-cut extract-audio videos/two-audio.mkv -o out/25-track1.m4a   # warns about 2 tracks
+./easy-cut extract-audio videos/two-audio.mkv -o out/25-track1.m4a          # warns about 2 tracks
 same_stream videos/two-audio.mkv 0:a:0 out/25-track1.m4a 0:a
 ./easy-cut xaud videos/two-audio.mkv --track 2 -o out/26-track2.ac3
 same_stream videos/two-audio.mkv 0:a:1 out/26-track2.ac3 0:a
 fails ./easy-cut xaud videos/two-audio.mkv --track 3 -o out/27.ac3
 fails ./easy-cut extract-audio videos/two-audio.mkv --track 0 -o out/28.ac3
-fails ./easy-cut cut videos/two-audio.mkv --track 2 -o out/29.mkv   # extract-audio-only option
+fails ./easy-cut cut videos/two-audio.mkv --track 2 -o out/29.mkv           # extract-audio-only option
 
 # default output names (written next to the input, so remove them again):
 # _audio[N][-TITLE][-LANGUAGE], N only with several tracks, language "und" left out

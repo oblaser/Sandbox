@@ -89,7 +89,8 @@ inputs without audio.
   `easy-cut: error: …` and exits 1. ffmpeg failures show the last 15 log lines
   and delete the output (`run_ffmpeg` treats its last argument as the output file);
   `-v` streams the full output and prints the command.
-- **Safety:** never overwrite an existing output without `-y`.
+- **Safety:** never overwrite an existing output without `-y`, and never write to an input, not
+  even with `-y` (`check_output()` compares with `fs::equivalent`, so `./a.mp4` = `a.mp4`).
 
 ## Conventions
 

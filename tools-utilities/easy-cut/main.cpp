@@ -394,7 +394,8 @@ static MediaInfo probe(const std::string& path) {
     if (!fs::is_regular_file(path)) throw Error("file not found: " + path);
     ProcResult r = run_process({"ffprobe", "-v", "error", "-of", "flat", "-show_entries",
                                 "format=duration,size,format_name:stream=codec_type,codec_name,"
-                                "codec_tag_string,width,height,pix_fmt,r_frame_rate,sample_rate,channels"
+                                "codec_tag_string,width,height,pix_fmt,r_frame_rate,"
+                                "sample_rate,channels"
                                 ":stream_tags=title,language",
                                 path},
                                Output::capture);
@@ -467,7 +468,14 @@ static std::string default_output(const std::string& input, const std::string& t
     return (p.parent_path() / (p.stem().string() + "_" + tag + e)).string();
 }
 
-static void check_output(const std::string& out, bool overwrite) {
+// Refuses to write over an input (also through another path to it, e.g. ./a.mp4 for a.mp4), and
+// over an existing file without -y. run_ffmpeg deletes the output on failure, so this matters.
+static void check_output(const std::string& out, const std::vector<std::string>& inputs,
+                         bool overwrite) {
+    std::error_code ec;
+    for (const auto& in : inputs)
+        if (fs::equivalent(out, in, ec))
+            throw Error("output " + out + " is the same file as input " + in);
     if (fs::exists(out) && !overwrite) throw Error(out + " already exists (use -y to overwrite)");
 }
 
@@ -547,7 +555,7 @@ static void cmd_cut(CutArgs a) {
                         fmt_time(total) + ")");
 
     std::string out = a.output.empty() ? default_output(a.input, "cut") : a.output;
-    check_output(out, a.overwrite);
+    check_output(out, {a.input}, a.overwrite);
 
     std::cout << "Cutting " << a.input << " -> " << out << "  ["
               << (a.accurate ? "re-encoding (frame-accurate)"
@@ -640,7 +648,7 @@ static void cmd_merge(const MergeArgs& a) {
     for (const auto& f : a.inputs) infos.push_back(probe(f));
 
     std::string out = a.output.empty() ? default_output(a.inputs[0], "merged") : a.output;
-    check_output(out, a.overwrite);
+    check_output(out, a.inputs, a.overwrite);
 
     bool compatible = true;
     for (size_t i = 1; i < infos.size(); ++i) {
@@ -673,7 +681,7 @@ static void cmd_rma(const std::string& input, const std::string& output, bool ov
     if (!info.first("audio")) throw Error(input + " has no audio stream (nothing to remove)");
 
     std::string out = output.empty() ? default_output(input, "noaudio") : output;
-    check_output(out, overwrite);
+    check_output(out, {input}, overwrite);
 
     std::cout << "Removing audio " << input << " -> " << out << "  [stream copy (lossless)]\n";
     // keep every stream (video, subtitles, ...) except audio
@@ -756,7 +764,7 @@ static void cmd_extract_audio(const std::string& input, const std::string& outpu
     std::string ext = audio_ext(codec);
     std::string out =
         output.empty() ? default_output(input, audio_tag(*audio[n - 1], n, count), ext) : output;
-    check_output(out, overwrite);
+    check_output(out, {input}, overwrite);
 
     std::cout << "Extracting audio " << input << " -> " << out << "  [stream copy (lossless), "
               << codec << (count > 1 ? ", track " + std::to_string(n) : "") << "]\n";
