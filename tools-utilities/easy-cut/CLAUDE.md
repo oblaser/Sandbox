@@ -66,7 +66,9 @@ inputs without audio.
   `anullsrc` silence. `difference()` tells the user why it is re-encoding.
 - **`rma` / `extract-audio` are stream copy only**, never re-encode: the kept streams stay
   bit for bit.
-  `rma` maps `0` minus `0:a`; `extract-audio` maps one audio track (`--track N`, 1-based) and
+  `rma` maps `0` minus `0:a`, and also minus every stream ffprobe reports as codec `unknown`
+  (e.g. the `mett` timed-metadata track of phones/action cams, which ffmpeg can't mux), with a
+  warning; `extract-audio` maps one audio track (`--track N`, 1-based) and
   picks the default output extension from the codec via `audio_ext()` (unknown codecs: `.mka`).
   Its default name is `<stem>_audio[N][-TITLE][-LANGUAGE]` (`audio_tag()`): `N` only with several
   audio tracks, language `und` left out, tag values cleaned by `file_label()` (other characters
@@ -84,7 +86,8 @@ inputs without audio.
   Add new fields to the `-show_entries` list in `probe()`. Stream tags are stored as
   `tags.<name>` (e.g. `tags.language`); `flat_value()` strips the quotes and unescapes.
 - **Errors:** throw `Error` with a message the user can act on. `main` prints
-  `easy-cut: error: …` and exits 1. ffmpeg failures show the last 15 log lines;
+  `easy-cut: error: …` and exits 1. ffmpeg failures show the last 15 log lines
+  and delete the output (`run_ffmpeg` treats its last argument as the output file);
   `-v` streams the full output and prints the command.
 - **Safety:** never overwrite an existing output without `-y`.
 

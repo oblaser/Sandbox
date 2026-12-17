@@ -39,7 +39,7 @@ extern char** environ;
 
 namespace fs = std::filesystem;
 
-static const char* VERSION = "0.1.1";
+static const char* VERSION = "0.1.2";
 static bool g_verbose = false;
 
 struct Error : std::runtime_error {
@@ -258,15 +258,25 @@ static ProcResult run_process(const std::vector<std::string>& args, Output mode)
 
 #endif
 
+// The last argument must be the output file: it is removed if ffmpeg fails, so a broken or
+// empty file doesn't block the next try (check_output already made sure it may be replaced).
 static void run_ffmpeg(const std::vector<std::string>& args) {
+    auto remove_output = [&] {
+        std::error_code ec;
+        fs::remove(args.back(), ec);
+    };
     if (g_verbose) {
         std::cerr << "$ " << join_cmd(args) << "\n";
         int rc = run_process(args, Output::inherit).code;
-        if (rc != 0) throw Error("ffmpeg failed (exit code " + std::to_string(rc) + ")");
+        if (rc != 0) {
+            remove_output();
+            throw Error("ffmpeg failed (exit code " + std::to_string(rc) + ")");
+        }
         return;
     }
     ProcResult r = run_process(args, Output::merged);
     if (r.code != 0) {
+        remove_output();
         // show the last lines of ffmpeg's log
         std::vector<std::string> lines;
         std::istringstream is(r.output);
@@ -384,7 +394,7 @@ static MediaInfo probe(const std::string& path) {
     if (!fs::is_regular_file(path)) throw Error("file not found: " + path);
     ProcResult r = run_process({"ffprobe", "-v", "error", "-of", "flat", "-show_entries",
                                 "format=duration,size,format_name:stream=codec_type,codec_name,"
-                                "width,height,pix_fmt,r_frame_rate,sample_rate,channels"
+                                "codec_tag_string,width,height,pix_fmt,r_frame_rate,sample_rate,channels"
                                 ":stream_tags=title,language",
                                 path},
                                Output::capture);
@@ -669,6 +679,17 @@ static void cmd_rma(const std::string& input, const std::string& output, bool ov
     // keep every stream (video, subtitles, ...) except audio
     std::vector<std::string> cmd = {"ffmpeg", "-hide_banner", "-y", "-i", input,
                                     "-map", "0", "-map", "-0:a", "-c", "copy"};
+    // ffmpeg can't write streams whose codec it doesn't know (e.g. the "mett" timed-metadata
+    // track of action cams and phones), so drop those
+    for (size_t k = 0; k < info.streams.size(); ++k) {
+        const Stream& s = info.streams[k];
+        std::string codec = s.get("codec_name");
+        if (s.get("codec_type") == "audio" || (!codec.empty() && codec != "unknown")) continue;
+        std::string tag = s.get("codec_tag_string");
+        warn("dropping stream " + std::to_string(k) + " (" + s.get("codec_type") +
+             (tag.empty() ? "" : ", " + tag) + "): ffmpeg can't copy this codec");
+        cmd.insert(cmd.end(), {"-map", "-0:" + std::to_string(k)});
+    }
     if (is_mp4_like(out)) cmd.insert(cmd.end(), {"-movflags", "+faststart"});
     cmd.push_back(out);
     run_ffmpeg(cmd);
@@ -783,9 +804,13 @@ static void cmd_info(const std::vector<std::string>& inputs) {
                           << (lang.empty() || lang == "und" ? "" : "  [" + lang + "]")
                           << (title.empty() ? "" : "  \"" + title + "\"") << "\n";
             }
-            else if (!t.empty())
-                std::cout << "  " << std::left << std::setw(9) << t << ": " << s.get("codec_name")
-                          << "\n";
+            else if (!t.empty()) {
+                // an unknown codec says nothing, so show its tag (e.g. "unknown (mett)")
+                std::string codec = s.get("codec_name"), tag = s.get("codec_tag_string");
+                bool unknown = codec.empty() || codec == "unknown";
+                std::cout << "  " << std::left << std::setw(9) << t << ": " << codec
+                          << (unknown && !tag.empty() ? " (" + tag + ")" : "") << "\n";
+            }
         }
     }
 }
